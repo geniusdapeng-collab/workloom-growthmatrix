@@ -185,6 +185,25 @@ function resolveVendorEntry(): string {
   throw new Error("未找到 vendor/supermickey/hyperreality-system/index.js");
 }
 
+function explicitCreativeIntensity(metadata: Record<string, unknown>): number | undefined {
+  const value = metadata.creativeIntensity;
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1 ? value : undefined;
+}
+
+function applyProjectCreativeIntensity(result: unknown, intensity: number | undefined): unknown {
+  let cloned: unknown;
+  try { cloned = structuredClone(result); } catch { cloned = result; }
+  if (intensity === undefined || !cloned || typeof cloned !== "object" || Array.isArray(cloned)) return cloned;
+  const tasks = (cloned as Record<string, unknown>).tasks;
+  if (!Array.isArray(tasks)) return cloned;
+  return {
+    ...(cloned as Record<string, unknown>),
+    tasks: tasks.map((task) => task && typeof task === "object" && !Array.isArray(task)
+      ? { ...(task as Record<string, unknown>), creative_style: intensity }
+      : task)
+  };
+}
+
 export function readReusedPortraitEvidence(root: string, cast: Record<string, any>): Record<string, unknown> {
   if (!cast || typeof cast.id !== "string" || !cast.id || !existsSync(root)) throw new Error("PORTRAIT_REUSE_NOT_FOUND：明确角色库不存在");
   const matches = readdirSync(root).flatMap(name => {
@@ -477,6 +496,17 @@ export class VideoStudio {
         });
         keep(installVendorRequirementBridge(system as unknown as RequirementBridgeTarget, metadata, log));
         keep(installVendorThemeBridge(system as unknown as ThemeBridgeTarget, metadata));
+        const themeGenerator = (system as unknown as {
+          creativeThemeGenerator?: { generate?: (input: unknown) => Promise<unknown> };
+        }).creativeThemeGenerator;
+        const projectIntensity = explicitCreativeIntensity(metadata);
+        if (themeGenerator && typeof themeGenerator.generate === "function") {
+          const generate = themeGenerator.generate;
+          themeGenerator.generate = async function (input: unknown) {
+            return applyProjectCreativeIntensity(await generate.call(this, input), projectIntensity);
+          };
+          keep(() => { themeGenerator.generate = generate; });
+        }
         keep(installVendorPrdBridge(system as unknown as PrdBridgeTarget, metadata, log, cfg.dataMining?.verifiedDossier
           ? (JSON.parse(cfg.dataMining.verifiedDossier.assemblyJson) as Record<string, unknown>).dossier as Record<string, unknown> : undefined,
           { llm: cfg.llm, workDir: cfg.workDir, projectId: input.projectId }));
