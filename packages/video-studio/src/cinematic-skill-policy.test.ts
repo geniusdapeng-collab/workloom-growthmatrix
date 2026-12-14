@@ -181,3 +181,70 @@ describe("技能文本 QC 的否定与预算", () => {
     expect(() => boundCinematicSkillContext(text, 0)).toThrow("SKILL_CONTEXT_BUDGET_INVALID");
   });
 });
+
+describe("逐镜节奏和创意指数进入实际摄影上下文", () => {
+  it("蓝图指数进入摄影排序、融合文本，镜头显式零优先且不会被旧值覆盖", async () => {
+    const router = makeRouter([skill("A"), skill("A"), skill("B"), skill("演技", "acting")]);
+    const plan = await planCinematicSkills([
+      { ...shot, shotId: "1" },
+      { ...shot, shotId: "2", _creativeIntensity: 0 },
+    ], { meta: { _metadata: { creativeIntensity: 0.95 } } }, router);
+    expect(router.matchSkillsV2).toHaveBeenNthCalledWith(1, expect.objectContaining({ intensity: 0.95 }), expect.objectContaining({ usedSkillRatio: {} }));
+    expect(router.matchSkillsV2).toHaveBeenNthCalledWith(2, expect.objectContaining({ intensity: 0 }), expect.objectContaining({ usedSkillRatio: { A: 1, 演技: 1 } }));
+    expect(plan.get("1")!.contextText).toContain("动静或明暗的反差");
+    expect(plan.get("2")!.contextText).toContain("创意指数 0，保持原动作自然节奏");
+    expect(plan.get("1")!.matched.map((item) => item.file)).toEqual(["A", "演技"]);
+  });
+
+  it("只有实际匹配才记入复用比例，明确空选仍不注入", async () => {
+    const router = makeRouter();
+    const result = await planCinematicSkills([shot, { ...shot, shotId: "next" }], {}, router, { llmCaller: async () => ({ picks: [] }) });
+    expect(router.matchSkillsV2).toHaveBeenNthCalledWith(2, expect.anything(), expect.objectContaining({ usedSkillRatio: {} }));
+    expect(result.get("next")!.contextText).toBe("");
+  });
+
+  it.each([
+    { fields: { durationSec: "4" }, value: 4, code: "0-1.2秒", end: "3-4秒" },
+    { fields: { durationSeconds: 6 }, value: 6, code: "0-1.8秒", end: "4.5-6秒" },
+  ])("主技能百分比先于长正文折算，辅技能不另起时间轴，$value 秒", async ({ fields, value, code, end }) => {
+    const router = makeRouter([skill("A"), skill("B")]);
+    router.buildSkillContextText = () => "镜头手法:\n" + "保持原构图。\n".repeat(300)
+      + "时间轴: 前30%机械臂，中45%太空舱，后25%潜水员\n";
+    const p = (await planCinematicSkills([{ ...shot, duration: undefined, fields }], {}, router)).get(shot.shotId)!;
+    expect(p.durationSeconds).toBe(value);
+    expect(p.contextText).toContain(code);
+    expect(p.contextText).toContain(end);
+    expect(p.contextText.match(/镜内节奏/g)).toHaveLength(1);
+    expect(p.contextText).not.toMatch(/机械臂|太空舱|潜水员/);
+    expect(p.contextText.length).toBeLessThanOrEqual(1800);
+  });
+
+  it("按完整原始秒表一次换算且不移植示例人物、台词或刻度", async () => {
+    const router = makeRouter();
+    router.buildSkillContextText = () => [
+      "◆ 技能「温情」", "镜头手法:", "太空舱中两人对话，停顿，跟拍机械臂。",
+      "时间轴: 0-1.5秒建立空间，1.5-3秒对话，3-4.5秒机械臂收回", "禁止词:", "- 焦点漂移：不能偏离主体",
+    ].join("\n");
+    const p = (await planCinematicSkills([shot], { _creativeIntensity: { intensity: 0.65 } }, router)).get(shot.shotId)!;
+    expect(p.contextText).toMatch(/0-1.667秒.*1.667-3.333秒.*3.333-5秒/);
+    expect(p.contextText).toContain("焦点漂移");
+    expect(p.contextText).toContain("创意指数 0.65");
+    expect(p.contextText).not.toMatch(/太空舱|机械臂|对话|4\.5秒/);
+  });
+
+  it.each(["前20%a中20%b后50%c", "0-1秒a，2-5秒b", "0-2秒a，1-4秒b", "只有形容词"])("错误时间轴不推测秒数 %s", async (clock) => {
+    const router = makeRouter();
+    router.buildSkillContextText = () => "镜头手法: 依原构图\n时间轴: " + clock;
+    const p = (await planCinematicSkills([{ ...shot, _creativeIntensity: false }], {}, router)).get(shot.shotId)!;
+    expect(p.contextText).not.toMatch(/时间轴|镜内节奏|创意指数/);
+    expect(p.intensity).toBeNull();
+  });
+
+  it("不能把未知运镜和被否定运镜用于强制匹配，显式摄影合同优先", async () => {
+    const router = makeRouter();
+    router.normalizeShotMeta = () => ({ cameraMode: "any", emotion: "tender" });
+    const input = { ...shot, cinematic: { camera: "锁死机位，不要手持" }, cameraString: "手持" };
+    expect(normalizeCinematicSkillShot(input).shot.cameraString).toBe("锁死机位，");
+    expect((await planCinematicSkills([input], {}, router)).get(shot.shotId)!.matched).toEqual([]);
+  });
+});

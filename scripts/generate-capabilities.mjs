@@ -6,7 +6,7 @@
  * 自动生成两份导览及 README 区块：
  *   ① docs/capabilities.auto.md   —— 入口、用途、依赖边界与来源
  *   ② docs/capabilities.auto.json —— 结构化数据（供 PPT 生成器等消费）
- *   ③ README.md 中 <!-- CAPABILITIES:BEGIN/END --> 区块 —— CNB 项目页入口
+ *   ③ README.md 中 <!-- CAPABILITIES:BEGIN/END --> 区块 —— GitHub 项目页入口
  *
  * 用法：
  *   node scripts/generate-capabilities.mjs          # 生成/更新（README 区块原地替换）
@@ -215,7 +215,7 @@ const md = `# ${productManifest.displayName || repoName} · 代码与能力入�
 > ${desc}
 > 本文件由 [generate-capabilities.mjs](../scripts/generate-capabilities.mjs) 自动生成（${data.generatedAt.slice(0, 10)}）。请修改生成器或事实输入后重新生成，不手改本文件。
 > ${evidenceNotice}
-> 产品身份：\`${productManifest.productId}\`；默认包：\`${productManifest.defaultBundle}\`；仓库：[${productManifest.repository}](https://cnb.cool/${productManifest.repository})。
+> 产品身份：\`${productManifest.productId}\`；默认包：\`${productManifest.defaultBundle}\`；仓库：[${productManifest.repository}](https://github.com/${productManifest.repository})。
 
 ## 从哪里开始
 

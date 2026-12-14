@@ -157,4 +157,56 @@ describe("实体与物理常识审核 agent", () => {
     expect(second.get("SC-01")).toBe(text);
     expect(PLAUSIBILITY_POLICY_VERSION).toBe("workloom.plausibility-review/v1");
   });
+
+  it("总评通过但明细有阻断项时保留问题、撤去补丁并拦截", async () => {
+    const input = { verdict: "pass", findings: [{ id: "anchor", shotId: "SC-01", severity: "blocker", issue: "道具没有支撑" }],
+      promptPatches: [{ shotId: "SC-01", clauses: ["旋转"] }], reason: "已通过" };
+    const reviewed = await reviewPlausibility(baseContext, {
+      env: llmEnv, fetchImpl: (async () => jsonResponse(input)) as typeof fetch,
+    });
+    expect(reviewed.verdict).toBe("block");
+    expect(reviewed.findings[0]?.id).toBe("anchor");
+    expect(reviewed.reason).toContain("冲突");
+    expect(reviewed.promptPatches).toEqual([]);
+  });
+
+  it.each([
+    { verdict: "pass" },
+    { verdict: "pass", findings: "忽略" },
+    { verdict: "pass", findings: [], promptPatches: {} },
+    { verdict: "pass", findings: [], promptPatches: [{ shotId: "SC-01", clauses: [{}] }] },
+  ])("缺失明细或伪造条款不可通过 %j", (response) => {
+    expect(() => parsePlausibilityAnswer(JSON.stringify(response))).toThrow(/PLAUSIBILITY_/);
+  });
+
+  it("允许单个被围栏包裹的结果和字符串里的括号，多个互相冲突的结果不可通过", () => {
+    const raw = JSON.stringify({ verdict: "pass", findings: [], reason: "书页上印有 {}" });
+    expect(parsePlausibilityAnswer("结论\n" + raw + "\n结束").reason).toContain("{}");
+    expect(() => parsePlausibilityAnswer(raw + "\n" + raw)).toThrow(/AMBIGUOUS/);
+  });
+
+  it("本次未送审的镜头不接收补丁，未传关键帧不声称已有图像", async () => {
+    let request = "";
+    const reviewed = await reviewPlausibility({ ...baseContext, stage: "pre-submit" }, {
+      env: llmEnv, fetchImpl: (async (_url, init) => {
+        request = String(init?.body);
+        return jsonResponse({ verdict: "pass", findings: [], promptPatches: [{ shotId: "已成功原片", clauses: ["改变动作"] }] });
+      }) as typeof fetch,
+    });
+    expect(request).toContain("本轮只有卡片与提示词");
+    expect(reviewed.verdict).toBe("unverified");
+    expect(reviewed.reason).toContain("OUT_OF_SCOPE");
+    expect(reviewed.promptPatches).toEqual([]);
+  });
+
+  it("空清单和重复镜头在模型调用之前拦截", async () => {
+    let calls = 0;
+    for (const shots of [[], [...baseContext.shots, ...baseContext.shots]]) {
+      const answer = await reviewPlausibility({ ...baseContext, shots }, {
+        env: llmEnv, fetchImpl: (async () => { calls++; return jsonResponse({}); }) as typeof fetch,
+      });
+      expect(answer.verdict).toBe("unverified");
+    }
+    expect(calls).toBe(0);
+  });
 });

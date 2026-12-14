@@ -76,3 +76,29 @@ describe("source-bound editorial rhythm", () => {
     p.soundCues = [{ atSeconds: 0.5, kind: "impact", reason: "too loud", gainDb: 10 }]; expect(() => rhythmSfxPlacements(p)).toThrow(/RHYTHM_SOUND_PLAN_INVALID/);
   });
 });
+
+describe("Matrix editorial boundaries", () => {
+  it("detects accumulated drift even if later cuts cancel the offset", () => {
+    const actual = [0.54, 2.04, 2.96];
+    const report = auditRhythmPlan(plan(), { actualDurationsSeconds: actual, frameToleranceSeconds: 0.05 });
+    expect(report.pass).toBe(false);
+    expect(report.issues.filter(i => i.code === "RHYTHM_CUT_DRIFT").map(i => i.segmentId)).toEqual(["reveal"]);
+    expect(auditRhythmPlan(plan(), { actualDurationsSeconds: [0.54, 1.96, 3] }).status).toBe("passed");
+  });
+  it("does not mistake an empty measurement array with a matching length for clock evidence", () => {
+    expect(codes(plan(), {actualDurationsSeconds: new Array(3)})).toContain("RHYTHM_OUTPUT_DURATION_MISMATCH");
+  });
+  it("keeps the declared speech edge inside the chosen range even below one frame", () => {
+    const p = plan();
+    p.segments[0]!.protectedRanges = [{inSeconds: 0.99, outSeconds: 1.45, kind: "speech", reason: "first syllable"}];
+    expect(codes(p)).toContain("RHYTHM_PROTECTED_CONTENT_CUT");
+  });
+  it("rejects ranges rounded to zero and non-boolean trim locks", () => {
+    const p = plan();
+    p.segments[0]!.outSeconds = 1.00000001;
+    expect(() => buildRhythmPlan(p)).toThrow("RHYTHM_SOURCE_RANGE_INVALID");
+    const q = plan();
+    q.segments[0]!.lockTrim = "false" as never;
+    expect(() => buildRhythmPlan(q)).toThrow("RHYTHM_TRIM_LOCK_INVALID");
+  });
+});
