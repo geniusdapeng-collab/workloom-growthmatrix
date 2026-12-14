@@ -52,6 +52,8 @@ export function buildRhythmPlan(input: RhythmPlanInput): RhythmPlan {
     seen.add(segment.id);
     if (!finite(segment.inSeconds) || !finite(segment.outSeconds) || segment.inSeconds < 0 || segment.outSeconds <= segment.inSeconds) throw new Error(`RHYTHM_SOURCE_RANGE_INVALID: ${segment.id}`);
     const durationSeconds = round(segment.outSeconds - segment.inSeconds);
+    if (!finite(durationSeconds) || durationSeconds <= 0 || !finite(cursor + durationSeconds)) throw new Error(`RHYTHM_SOURCE_RANGE_INVALID: ${segment.id}`);
+    if (segment.lockTrim !== undefined && typeof segment.lockTrim !== "boolean") throw new Error(`RHYTHM_TRIM_LOCK_INVALID: ${segment.id}`);
     if (segment.durationSeconds !== undefined && (!finite(segment.durationSeconds) || Math.abs(segment.durationSeconds - durationSeconds) > 0.002)) throw new Error(`RHYTHM_DURATION_CONFLICT: ${segment.id}`);
     if (segment.role !== undefined && !["fast", "hold", "breath", "story"].includes(segment.role)) throw new Error(`RHYTHM_ROLE_INVALID: ${segment.id}`);
     const startSeconds = cursor; cursor = round(cursor + durationSeconds);
@@ -86,7 +88,7 @@ export function auditRhythmPlan(input: RhythmPlanInput, options: {
     for (const range of Array.isArray(segment.protectedRanges) ? segment.protectedRanges : []) {
       if (!range || !finite(range.inSeconds) || !finite(range.outSeconds) || range.inSeconds < 0 || range.outSeconds <= range.inSeconds
         || !["speech", "action"].includes(range.kind) || typeof range.reason !== "string" || !range.reason.trim()) issue("RHYTHM_PROTECTION_INVALID", "error", "Protected interval requires source in/out, kind, and evidence reason", segment.id);
-      else if (range.inSeconds < segment.inSeconds - safeTolerance || range.outSeconds > segment.outSeconds + safeTolerance) issue("RHYTHM_PROTECTED_CONTENT_CUT", "error", `${range.kind}: ${range.reason}`, segment.id);
+      else if (range.inSeconds < segment.inSeconds || range.outSeconds > segment.outSeconds) issue("RHYTHM_PROTECTED_CONTENT_CUT", "error", `${range.kind}: ${range.reason}`, segment.id);
     }
     if (plan.profile === "fast-cut" && (typeof segment.cutReason !== "string" || !segment.cutReason.trim())) issue("RHYTHM_CUT_REASON_MISSING", "error", "Explicit fast cut requires a story, action, speech, or measured beat reason", segment.id);
   }
@@ -124,9 +126,24 @@ export function auditRhythmPlan(input: RhythmPlanInput, options: {
   const actual = options.actualDurationsSeconds;
   if (actual !== undefined) {
     if (!Array.isArray(actual) || actual.length !== plan.segments.length) issue("RHYTHM_OUTPUT_COUNT_MISMATCH", "error", "Measured output intervals do not cover the declared sequence");
-    else actual.forEach((duration, index) => {
-      if (!finite(duration) || duration <= 0 || Math.abs(duration - plan.segments[index]!.durationSeconds) > safeTolerance) issue("RHYTHM_OUTPUT_DURATION_MISMATCH", "error", `Measured ${duration}s; planned ${plan.segments[index]!.durationSeconds}s`, plan.segments[index]!.id);
-    });
+    else {
+      // A one-frame allowance at every segment cannot excuse a displaced cut or subtitle later.
+      let position = 0;
+      for (const [index, segment] of plan.segments.entries()) {
+        const duration = actual[index];
+        if (!finite(duration) || duration <= 0) {
+          issue("RHYTHM_OUTPUT_DURATION_MISMATCH", "error", "Measured duration is missing or invalid", segment.id);
+          break;
+        }
+        position += duration;
+        if (Math.abs(duration - segment.durationSeconds) > safeTolerance + 1e-9) {
+          issue("RHYTHM_OUTPUT_DURATION_MISMATCH", "error", `Measured ${duration}s; planned ${segment.durationSeconds}s`, segment.id);
+        }
+        if (Math.abs(position - segment.endSeconds) > safeTolerance + 1e-9) {
+          issue("RHYTHM_CUT_DRIFT", "error", `Output boundary ${round(position)}s, expected ${segment.endSeconds}s`, segment.id);
+        }
+      }
+    }
   }
   const pass = !issues.some((entry) => entry.severity === "error");
   return { version: RHYTHM_PLAN_VERSION, pass, status: pass ? actual !== undefined ? "passed" : "unverified" : "failed", plan, issues,

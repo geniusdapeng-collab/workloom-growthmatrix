@@ -124,6 +124,14 @@ export interface PlausibilityResult {
 
 /** 组装送审上下文：把"事实"给足（档案/角色/平台/卡片/提示词），不作任何品类规则注入。 */
 export function buildPlausibilityContext(input: PlausibilityContextInput): Record<string, unknown> {
+  const ids = new Set<string>();
+  if (!Array.isArray(input.shots) || !input.shots.length) throw new Error("PLAUSIBILITY_SHOTS_EMPTY: 没有待审核镜头");
+  for (const shot of input.shots) {
+    if (typeof shot?.shotId !== "string" || !shot.shotId.trim() || shot.shotId !== shot.shotId.trim() || ids.has(shot.shotId)) {
+      throw new Error("PLAUSIBILITY_SHOT_INVALID: 镜头标识为空、含首尾空白或重复");
+    }
+    ids.add(shot.shotId);
+  }
   const context = {
     policy: PLAUSIBILITY_POLICY_VERSION,
     stage: input.stage,
@@ -177,7 +185,10 @@ export function parseJsonObjectLoose(text: string): unknown {
     if (char === "{") depth += 1;
     else if (char === "}") {
       depth -= 1;
-      if (depth === 0) return JSON.parse(text.slice(start, index + 1));
+      if (depth === 0) {
+        if (text.slice(index + 1).includes("{")) throw new Error("PLAUSIBILITY_JSON_AMBIGUOUS: 评审包含多个 JSON 对象");
+        return JSON.parse(text.slice(start, index + 1));
+      }
     }
   }
   return JSON.parse(text);
@@ -190,12 +201,16 @@ export function parsePlausibilityAnswer(raw: string): { verdict: "pass" | "block
   const value = parseJsonObjectLoose(stripped) as Record<string, unknown>;
   const verdict = value.verdict === "block" ? "block" : value.verdict === "pass" ? "pass" : null;
   if (!verdict) throw new Error("PLAUSIBILITY_VERDICT_INVALID: 缺少 verdict(pass|block)");
-  const findingsRaw = Array.isArray(value.findings) ? value.findings : [];
+  if (!Array.isArray(value.findings)) throw new Error("PLAUSIBILITY_FINDINGS_INVALID: findings 必须是数组");
+  if (value.promptPatches !== undefined && !Array.isArray(value.promptPatches)) {
+    throw new Error("PLAUSIBILITY_PATCH_INVALID: promptPatches 必须是数组");
+  }
+  const findingsRaw = value.findings;
   const findings: PlausibilityFinding[] = findingsRaw.map((item, index) => {
     const row = item && typeof item === "object" ? item as Record<string, unknown> : {};
     const severity = row.severity === "blocker" ? "blocker" : row.severity === "warning" ? "warning" : null;
     if (!severity) throw new Error(`PLAUSIBILITY_FINDING_INVALID: findings[${index}].severity`);
-    const issue = trim(row.issue);
+    const issue = typeof row.issue === "string" ? row.issue.trim() : "";
     if (!issue) throw new Error(`PLAUSIBILITY_FINDING_INVALID: findings[${index}].issue`);
     return {
       id: trim(row.id) || `plausibility-${index + 1}`,
@@ -208,13 +223,18 @@ export function parsePlausibilityAnswer(raw: string): { verdict: "pass" | "block
   });
   const patches: PlausibilityPromptPatch[] = (Array.isArray(value.promptPatches) ? value.promptPatches : []).map((item) => {
     const row = item && typeof item === "object" ? item as Record<string, unknown> : {};
-    const shotId = trim(row.shotId);
-    const clauses = Array.isArray(row.clauses) ? row.clauses.map(trim).filter(Boolean) : [];
+    const shotId = typeof row.shotId === "string" ? row.shotId.trim() : "";
+    const clauses = Array.isArray(row.clauses) && row.clauses.every((clause) => typeof clause === "string" && clause.trim())
+      ? [...new Set(row.clauses.map(trim))] : [];
     if (!shotId || clauses.length === 0) throw new Error("PLAUSIBILITY_PATCH_INVALID: promptPatches 需 {shotId, clauses[]}");
     return { shotId, clauses };
   });
-  if (verdict === "block" && !findings.some((finding) => finding.severity === "blocker")) {
+  const blocked = findings.some((finding) => finding.severity === "blocker");
+  if (verdict === "block" && !blocked) {
     throw new Error("PLAUSIBILITY_VERDICT_INVALID: verdict=block 但没有 blocker finding");
+  }
+  if (verdict === "pass" && blocked) {
+    return { verdict: "block", findings, promptPatches: [], reason: "总评与阻断项冲突，保留阻断项并停止写入补丁" };
   }
   return { verdict, findings, promptPatches: patches, reason: trim(value.reason) || (verdict === "block" ? "存在不成立的事实/常识" : "实体与物理常识通过") };
 }
@@ -274,9 +294,10 @@ export async function reviewPlausibility(
         "你是影视监制中的【实体与物理常识审核 agent】。用你自己的世界知识判断，不要假设观众或审查方已提供任何品类规则表。",
         "对每个镜头逐条回答下列问题；不能确定的写进 warning 并说明缺什么证据，不要编造。",
         ...PLAUSIBILITY_RUBRIC.map((line, index) => `${index + 1}. ${line}`),
-        input.stage === "pre-submit"
-          ? "本轮附有关键帧画面（逐镜）：比例、身份、装备、品牌保真与真实感必须结合画面判断；只凭文字看不到的缺陷要在本轮报出。"
+        input.stage === "pre-submit" && images.length
+          ? "按实际附带的镜头证据，结合画面判断比例、身份、装备、品牌保真与真实感。未附帧的镜头只审核文字，不能把没有证据的画面写为已验证。"
           : "本轮只有卡片与提示词：请判断逻辑/常识/口径层面是否成立（无人驾驶、缺装备、比例无锚、台词与语言、叙事逻辑等）。",
+        "promptPatches 只允许指向当前送审镜头的 shotId。发现任何 blocker 必须返回 block。",
         "送审事实（JSON，完整）：",
         JSON.stringify(context),
         '只输出 JSON：{"verdict":"pass|block","findings":[{"id":"","severity":"blocker|warning","shotId":"","issue":"","why":"","fix":""}],"promptPatches":[{"shotId":"","clauses":["中文提示词条款"]}],"reason":"一句话结论"}',
@@ -297,8 +318,12 @@ export async function reviewPlausibility(
       retries: 1,
     });
     const parsed = parsePlausibilityAnswer(result.text);
+    const ids = new Set(input.shots.map((shot) => shot.shotId));
+    if (parsed.promptPatches.some((patch) => !ids.has(patch.shotId))) {
+      throw new Error("PLAUSIBILITY_PATCH_OUT_OF_SCOPE: 补丁指向本次未送审的镜头");
+    }
     const blockers = parsed.findings.filter((finding) => finding.severity === "blocker");
-    const verdict = parsed.verdict === "block" && blockers.length > 0 ? "block" : "pass";
+    const verdict = parsed.verdict;
     log(`[plausibility][${input.stage}] ${verdict}：blocker ${blockers.length} · warning ${parsed.findings.length - blockers.length}`);
     return {
       ...base, verdict, findings: parsed.findings, promptPatches: parsed.promptPatches,
